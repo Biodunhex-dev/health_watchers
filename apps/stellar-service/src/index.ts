@@ -23,6 +23,7 @@ import dotenv from 'dotenv';
 import logger from './logger.js';
 import { stellarConfig } from './config.js';
 import { assertMainnetSafety } from './guards.js';
+import { pause, unpause, getPauseState, isPaused } from './emergency-pause.js';
 
 dotenv.config();
 
@@ -52,6 +53,21 @@ const requireSecret = (req: express.Request, res: express.Response, next: expres
     return res.status(401).json({ error: 'Invalid secret' });
   }
 
+  return next();
+};
+
+// Middleware: Block state-changing operations when paused (repayment/verify exempt)
+const requireNotPaused = (_req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (isPaused()) {
+    const state = getPauseState();
+    return res.status(503).json({
+      error: 'ServicePaused',
+      message: 'Service is under emergency pause. Only read operations and repayments are allowed.',
+      pausedAt: state.pausedAt,
+      autoUnpauseAt: state.autoUnpauseAt,
+      reason: state.reason,
+    });
+  }
   return next();
 };
 
@@ -90,8 +106,28 @@ app.get('/health', async (req, res) => {
   });
 });
 
+// ── Emergency Pause ───────────────────────────────────────────────────────────
+
+// GET /pause/status — read pause state (public)
+app.get('/pause/status', (_req, res) => {
+  return res.json(getPauseState());
+});
+
+// POST /pause — activate emergency pause (admin only)
+app.post('/pause', requireSecret, (req, res) => {
+  const { reason } = req.body ?? {};
+  const state = pause('admin', reason);
+  return res.json({ success: true, ...state });
+});
+
+// POST /unpause — lift emergency pause (admin only)
+app.post('/unpause', requireSecret, (_req, res) => {
+  const state = unpause('admin');
+  return res.json({ success: true, ...state });
+});
+
 // ✅ PROTECTED: POST /fund (requires secret, testnet only)
-app.post('/fund', requireSecret, async (req, res) => {
+app.post('/fund', requireSecret, requireNotPaused, async (req, res) => {
   // Return 403 on mainnet - Friendbot is testnet-only
   if (stellarConfig.network === 'mainnet') {
     return res.status(403).json({ 
@@ -110,7 +146,7 @@ app.post('/fund', requireSecret, async (req, res) => {
 });
 
 // ✅ PROTECTED: POST /intent (requires secret)
-app.post('/intent', requireSecret, async (req, res) => {
+app.post('/intent', requireSecret, requireNotPaused, async (req, res) => {
   try {
     const { fromPublicKey, toPublicKey, amount } = req.body;
     const result = await createIntent(fromPublicKey, toPublicKey, amount);
@@ -167,7 +203,7 @@ app.get('/balance/:publicKey', requireSecret, async (req, res) => {
 });
 
 // ✅ PROTECTED: POST /trustline/usdc (requires secret)
-app.post('/trustline/usdc', requireSecret, async (req, res) => {
+app.post('/trustline/usdc', requireSecret, requireNotPaused, async (req, res) => {
   try {
     const { publicKey, usdcIssuer } = req.body;
     if (!publicKey || !usdcIssuer) {
@@ -230,7 +266,7 @@ app.get('/orderbook', async (req, res) => {
 });
 
 // ✅ PROTECTED: POST /fee-bump — wrap inner XDR in a platform-sponsored fee bump tx
-app.post('/fee-bump', requireSecret, async (req, res) => {
+app.post('/fee-bump', requireSecret, requireNotPaused, async (req, res) => {
   try {
     const { innerXdr } = req.body;
     if (!innerXdr) {
